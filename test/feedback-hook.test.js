@@ -549,34 +549,54 @@ test("a receiver that is down is retried until it is up, and the same batch id l
 });
 
 test("the retry rate is bounded, not the attempt count: backoff doubles to a cap and close() stops it", async () => {
-  const { dir, script, record, log, attempts, mode } = await createHookDir();
+  // The cadence is measured over a loopback webhook, not a spawned command: one attempt costs the
+  // engine's own backoff wait plus a millisecond-scale request on every platform, whereas a spawn
+  // costs a process start (~100ms on Windows) that drowns the waits the test exists to observe.
+  const attempts = [];
+  const receiver = createServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      // performance.now() is monotonic: a wall-clock step mid-test cannot shrink the span below.
+      attempts.push(performance.now());
+      res.writeHead(503).end("receiver down");
+    });
+  });
+  await new Promise((resolve) => receiver.listen(0, "127.0.0.1", () => resolve()));
+  const receiverPort = /** @type {import("node:net").AddressInfo} */ (receiver.address()).port;
+  const logs = [];
   try {
     const delivery = createFeedbackHookDelivery(
-      {
-        webhook: null,
-        command: [process.execPath, script],
-        extraEnv: { HOOK_RECORD: record, HOOK_LOG: log, HOOK_ATTEMPTS: attempts, HOOK_MODE_FILE: mode },
-      },
-      { retryDelayMs: 5, retryMaxDelayMs: 30 },
+      { webhook: `http://127.0.0.1:${receiverPort}/inbox`, command: null, extraEnv: {} },
+      { retryDelayMs: 5, retryMaxDelayMs: 30, logFailure: (line) => logs.push(line) },
     );
     await delivery.accept(annotationPayload());
-    // Delays double from 5ms to the 30ms cap: 5, 10, 30, 30, ... Over 400ms that is roughly a
-    // dozen attempts - a spin would be hundreds, a give-up would be one or two.
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    const spinCount = (await readJsonl(log)).length;
-    assert.ok(spinCount >= 5, `expected a kept-up retry cadence, saw ${spinCount} attempts`);
-    assert.ok(spinCount <= 40, `expected a bounded retry cadence, saw ${spinCount} attempts in 400ms`);
-    assert.equal((await readJsonl(record)).length, 0, "the receiver is still down, so nothing landed");
-    assert.equal(delivery.pending().length, 1);
+    // Waits double from 5ms to the 30ms cap: 5, 10, 20, 30, 30, ... Six attempts therefore need at
+    // least 95ms of the engine's own waiting. Waiting for them (rather than counting attempts in a
+    // fixed window) proves the retries keep up without depending on how fast the machine is, and a
+    // give-up that stops after one or two attempts never gets here.
+    await waitFor(() => attempts.length >= 6, 8_000, "a kept-up retry cadence");
+    const spanMs = attempts[5] - attempts[0];
+    assert.ok(spanMs >= 90, `expected the backoff's own waits to pace the attempts, saw 6 in ${spanMs}ms`);
+    const waits = logs.map((line) => Number(/retrying in (\d+)ms/.exec(line)?.[1]));
+    assert.deepEqual(
+      waits.slice(0, 5),
+      [5, 10, 20, 30, 30],
+      "the backoff doubles from the floor to the cap and stays there",
+    );
+    assert.ok(
+      waits.every((wait) => wait >= 5 && wait <= 30),
+      "every wait stays inside the configured bounds",
+    );
+    assert.equal(delivery.pending().length, 1, "the receiver is still down, so the batch stays queued");
 
     delivery.close();
     // An attempt already in flight is allowed to finish; settle, then nothing more moves.
     await new Promise((resolve) => setTimeout(resolve, 150));
-    const stopped = (await readJsonl(log)).length;
+    const stopped = attempts.length;
     await new Promise((resolve) => setTimeout(resolve, 120));
-    assert.ok((await readJsonl(log)).length <= stopped + 1, "close() halts the retries of a pending batch");
+    assert.ok(attempts.length <= stopped + 1, "close() halts the retries of a pending batch");
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    await new Promise((resolve) => receiver.close(resolve));
   }
 });
 
@@ -697,6 +717,10 @@ test("a record write that fails degrades to in-memory retries and never breaks t
     assert.match(logs[0], /feedback outbox record failed/);
     assert.match(logs[0], /disk on fire/);
     await waitFor(async () => (await countLines(record)) >= 1);
+    // The receiver's append is visible before its exit reaches the engine (a wide window on
+    // Windows, where process teardown is slow), so wait for the engine to reap the delivered
+    // batch, not just for the receiver's own side effect.
+    await waitFor(() => delivery.pending().length === 0, 8_000, "the engine to settle after the landing");
     assert.deepEqual(delivery.pending(), []);
     delivery.close();
   } finally {
