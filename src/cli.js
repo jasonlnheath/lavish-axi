@@ -62,6 +62,7 @@ import { findPlaybook, listPlaybooks, playbookIds, PLAYBOOK_ROUTER_HELP } from "
 import { analyzeSelfPaint, SELF_PAINT_WARNING } from "./self-paint.js";
 import { resolveDesignAssetPath, serve } from "./server.js";
 import { isHtmlPath } from "./artifact-path.js";
+import { createFeedbackOutbox, feedbackOutboxDir } from "./feedback-outbox.js";
 import { canonicalFile, sessionKey, SessionStore } from "./session-store.js";
 import { generateSharePassword } from "./share-password.js";
 import { initDefaultTelemetry } from "./telemetry.js";
@@ -84,6 +85,7 @@ const COMMANDS = new Set([
   "export",
   "share",
   "libraries",
+  "outbox",
 ]);
 // SDK-reserved built-ins (e.g. `update`) must reach runAxiCli untouched; otherwise
 // the bare-arg normalization below would rewrite them into the hidden `open` command.
@@ -238,6 +240,7 @@ export async function run(argv) {
         export: exportCommand,
         share: shareCommand,
         libraries: librariesCommand,
+        outbox: outboxCommand,
       },
       getCommandHelp: (command) => getCommandHelp(command, { agent }),
     });
@@ -1336,6 +1339,67 @@ async function librariesCommand(args) {
     search: flagValue(args, "--search") || "",
     library: flagValue(args, "--library") || "",
   });
+}
+
+// The durable pending set of the feedback hook lane (docs/invariants.md#feedback-hook-push-lane):
+// one batch per file under <state-dir>/feedback-outbox/. Read straight from disk so it answers
+// while no server runs - which is exactly when the operator wants to know what is stuck.
+async function outboxCommand() {
+  const dir = feedbackOutboxDir(stateFile());
+  const { entries, skipped } = await createFeedbackOutbox(dir).load();
+  return createOutboxOutput({
+    dir: collapseHomeDirectory(dir, os.homedir()),
+    entries,
+    skipped,
+    home: os.homedir(),
+  });
+}
+
+/**
+ * @param {{ dir: string, entries: Array<{ seq: number, payload: any }>, skipped: Array<{ file: string, reason: string }>, home?: string }} options
+ */
+export function createOutboxOutput({ dir, entries, skipped, home = "" }) {
+  /** @type {Record<string, any>} */
+  const output = {
+    dir,
+    pending: entries.length,
+  };
+  if (skipped.length > 0) {
+    output.skipped = skipped.map((entry) => ({ file: path.basename(entry.file), reason: entry.reason }));
+  }
+  if (entries.length === 0) {
+    output.help = [
+      "No feedback batches are waiting. The outbox fills only while a server with a feedback hook (--feedback-cmd or --feedback-webhook) accepts a Send it has not delivered yet",
+      "Run `lavish-axi server --help` for the feedback hook flags",
+    ];
+    return output;
+  }
+  output.oldest_at = entries[0].payload?.at || "";
+  output.batches = entries.map((entry) => ({
+    batch_id: entry.payload?.batch_id,
+    seq: entry.seq,
+    session: entry.payload?.session?.key,
+    file: collapseHomeDirectory(String(entry.payload?.session?.file || ""), home),
+    prompts: Array.isArray(entry.payload?.prompts) ? entry.payload.prompts.length : 0,
+    at: entry.payload?.at || "",
+    preview: previewPrompt(entry.payload?.prompts),
+  }));
+  output.help = [
+    "Batches are retried in send order with backoff until the hook accepts them; the oldest lands first, and the same batch_id lands again if a retry re-sends it",
+    "A send accepted while no hook was configured never enters the outbox - it relies on `lavish-axi poll` alone",
+  ];
+  return output;
+}
+
+/**
+ * @param {any[] | undefined} prompts
+ */
+function previewPrompt(prompts) {
+  const text = String(Array.isArray(prompts) ? prompts[0]?.prompt || "" : "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return "";
+  return text.length > 100 ? `${text.slice(0, 100)}…` : text;
 }
 
 /**
@@ -2730,7 +2794,7 @@ export function getCommandHelp(command, { agent = "generic" } = {}) {
 }
 
 function createTopLevelHelp({ agent = "generic" } = {}) {
-  return `lavish-axi - Lavish Editor AXI\n\nUsage:\n  lavish-axi\n  lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  lavish-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>]\n  lavish-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>)\n  lavish-axi end <html-file>\n  lavish-axi export <html-file> [--out <path>]\n  lavish-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  lavish-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  lavish-axi share --unpublish --site <site_id> --update-key <key>\n  lavish-axi stop\n  lavish-axi playbook [playbook_id]\n  lavish-axi design\n  lavish-axi libraries [--search <text>] [--library <id>]\n  lavish-axi setup hooks\n  lavish-axi setup plugin\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls until the user sends feedback, ends the session, or leaves every review window disconnected past the reconnect grace period, staying silent while it waits - never kill it. Layout issues the browser detects are passive: they collect in the user's Layout issues inbox in the Lavish top bar and reach the agent only when the user selects them and queues the fixes, as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} ${POLL_SEND_AND_END_RULE} Use \`lavish-axi reply\` when handing a result back without waiting for more feedback: it exits 0 only after the server accepts the reply, so the board stops showing Working. \`poll --agent-reply\` posts a reply and then keeps waiting.\n\n`;
+  return `lavish-axi - Lavish Editor AXI\n\nUsage:\n  lavish-axi\n  lavish-axi <html-file> [--no-open] [--no-gate] [--reopen]\n  lavish-axi poll <html-file> [--owner <label>] [--takeover] [--agent-reply "..."] [--agent-reply-file <path>]\n  lavish-axi reply <html-file> (--agent-reply "..." | --agent-reply-file <path>)\n  lavish-axi end <html-file>\n  lavish-axi export <html-file> [--out <path>]\n  lavish-axi share <html-file> [--private | --password <pw>] [--token <t>]\n  lavish-axi share <html-file> --site <site_id> --update-key <key> [--private | --password <pw>]\n  lavish-axi share --unpublish --site <site_id> --update-key <key>\n  lavish-axi stop\n  lavish-axi playbook [playbook_id]\n  lavish-axi design\n  lavish-axi libraries [--search <text>] [--library <id>]\n  lavish-axi outbox\n  lavish-axi setup hooks\n  lavish-axi setup plugin\n\n${DESIGN_SYSTEM_HINT}\n\nNote: poll long-polls until the user sends feedback, ends the session, or leaves every review window disconnected past the reconnect grace period, staying silent while it waits - never kill it. Layout issues the browser detects are passive: they collect in the user's Layout issues inbox in the Lavish top bar and reach the agent only when the user selects them and queues the fixes, as an ordinary tag "layout-warnings" prompt. Do not pass --timeout-ms during normal agent use; it is for tests and debugging only. ${pollExecutionGuidance({ agent })} ${POLL_SEND_AND_END_RULE} Use \`lavish-axi reply\` when handing a result back without waiting for more feedback: it exits 0 only after the server accepts the reply, so the board stops showing Working. \`poll --agent-reply\` posts a reply and then keeps waiting.\n\n`;
 }
 
 function createCommandHelp({ agent = "generic" } = {}) {
@@ -2744,9 +2808,10 @@ function createCommandHelp({ agent = "generic" } = {}) {
     stop: `Usage: lavish-axi stop [--port <port>]\n\nShut down the background Lavish Editor server. The server also stops itself when no browser or poll has been connected for a while (LAVISH_AXI_IDLE_TIMEOUT_MS, default 30m) and immediately when the last session ends with nothing connected.\n`,
     playbook: `Usage: lavish-axi playbook [playbook_id]\n\nList focused artifact guidance playbooks, or show one playbook by ID. Known IDs: diagram, table, comparison, plan, code, input, explanation, slides.\n\n${PLAYBOOK_ROUTER_HELP}\n\nExamples:\n  lavish-axi playbook\n  lavish-axi playbook diagram\n  lavish-axi playbook input\n`,
     libraries: `Usage: lavish-axi libraries [--search <text>] [--library <id>]\n\nList the Excalidraw libraries (.excalidrawlib files) the user copied into ~/.lavish-axi/excalidraw-libraries, or LAVISH_AXI_STATE_DIR/excalidraw-libraries when set. Their items appear in every whiteboard's library panel. --search lists item refs whose ref contains every search word; --library lists one library's item refs. Lavish only reads this directory and never downloads libraries.\n\nExamples:\n  lavish-axi libraries\n  lavish-axi libraries --search lambda\n  lavish-axi libraries --library aws-architecture-icons\n`,
+    outbox: `Usage: lavish-axi outbox\n\nList the feedback hook batches that were accepted but not yet delivered - one JSON file per batch under ~/.lavish-axi/feedback-outbox, or LAVISH_AXI_STATE_DIR/feedback-outbox when set. This reads disk, not the server, so it answers while no server is running, which is exactly when a stuck receiver is the thing to check. Each batch shows its batch_id, send order, session, accept time, and first note. Batches are retried in send order with backoff until every configured hook channel accepts them, so the oldest lands first; a receiver must deduplicate by batch_id, because a retry re-sends the same batch. A send accepted while no hook was configured never enters the outbox - it relies on \`lavish-axi poll\` alone.\n\nExamples:\n  lavish-axi outbox\n`,
     design: `Usage: lavish-axi design\n\nShow a copy-pasteable CDN snippet for Tailwind CSS browser runtime v4 + DaisyUI v5 + themes, the whiteboard (Mermaid) opt-in snippet, a content-to-playbook router, an optional layout safety CSS snippet, plus technical reference for DaisyUI components. ${PLAYBOOK_ROUTER_HELP} Lavish artifacts stay portable HTML. This CDN snippet is the design fallback, not the default: inspect the subject project before falling back, and paste the layout safety CSS only when useful for dense nested grid/flex layouts, badges, wide fonts, or local media. ${DESIGN_PRIORITY_RULE}\n`,
     setup: `Usage: lavish-axi setup hooks\n       lavish-axi setup plugin\n\nhooks: install or repair agent SessionStart hooks for lavish-axi ambient context in Claude Code, Codex, OpenCode, and GitHub Copilot CLI. Restart your agent session afterward to receive the context. This is the primary integration - it carries live session state.\n\nplugin: register the installed lavish-axi package as an Agent Plugin (agent-plugins.org) in VS Code, Cursor, and GitHub Copilot CLI. The installed package directory is itself the plugin root, so nothing is downloaded and no marketplace is involved. Reload each client afterward. Codex users should use \`setup hooks\` instead.\n\nBoth actions are explicit opt-in, idempotent, and repair a stale path after a reinstall.\n`,
-    server: `Usage: lavish-axi server [--port 4387] [--verbose] [--also-listen <host>...] [--feedback-webhook <url>] [--feedback-cmd "<program> [args...]"] [--feedback-hook-env <KEY[=VALUE]>...]\n\nRun the local Lavish Editor server. Pass --verbose (or set LAVISH_AXI_DEBUG=1) to log session and watcher events to stderr. Detached server output is appended to ~/.lavish-axi/server.log, or LAVISH_AXI_STATE_DIR/server.log when set, for startup and crash diagnostics.\n\nA feedback hook pushes a review note the moment the browser sends it, so delivery no longer depends on an agent currently holding \`lavish-axi poll\` for that board. --feedback-webhook <url> POSTs the batch as JSON to an http(s) endpoint you run; --feedback-cmd "<program> [args...]" runs a local program with the same JSON on stdin (no shell runs it, so $VAR is never expanded - quote the whole command as one argument). --feedback-hook-env is repeatable and gives a --feedback-cmd hook extra environment: KEY=VALUE sets it inline, and a bare KEY carries this server's own value for that name, which is how a signing secret stays out of every process listing. Both channels deliver the same object a poll hands the agent for that batch: \`session\` (file, key, status "feedback", plus \`session_ended\` and \`ended_by\` when the note ended the session), \`prompts\` (each with \`prompt\`, \`selector\`, \`tag\`, \`text\`, and any resolved attachments), \`dom_snapshot\`, and the server's accept time \`at\`.\n\nDelivery is additional and best-effort, never a replacement: the batch stays queued for \`lavish-axi poll\`, no hook delays or blocks that queue or the Send itself, a hook that fails only logs, each delivery retries at most once, and a batch that merely arrives again (a stale browser bubble, or a disconnected poll handing its taken batch back through \`restore\`) never re-fires a hook. The hook never marks a note Delivered or Done - that bookkeeping belongs to the poll lane. These flags belong to this command only: on any other command they are refused rather than silently ignored, because which hook a note reaches must not depend on whichever agent opened that board. LAVISH_AXI_FEEDBACK_WEBHOOK and LAVISH_AXI_FEEDBACK_CMD configure the same hook from the environment, which is the only channel that survives a server Lavish auto-starts or replaces for you - a hook configured by flag lives exactly as long as the server you started with that flag. See the README's Feedback hooks section.\n\nBy default Lavish binds to 127.0.0.1 and, when Tailscale is running, this machine's Tailscale IPv4. Any explicit LAVISH_AXI_HOST overrides automatic Tailscale binding; wildcard values such as 0.0.0.0 or :: are restricted to loopback. An explicit non-wildcard LAVISH_AXI_HOST sets the bind address, and the server also listens on 127.0.0.1 so every local CLI finds it; --also-listen adds further concrete addresses (the CLI passes it when it replaces a server, to keep every address the old one served). An address that cannot be bound is retried in the background and reported as network_warning. Binding beyond loopback exposes an unauthenticated server that can read and serve arbitrary local files to anything that can reach it, so only do so on a trusted network. With automatic binding enabled, a successfully bound Tailscale listener uses its MagicDNS name in generated session links; otherwise LAVISH_AXI_LINK_HOST can set the link hostname. See README's Allowed hosts section for Host allowlisting and LAVISH_AXI_ALLOWED_HOSTS. LAVISH_AXI_NO_OPEN=1 (or --no-open) suppresses the local browser launch.\n`,
+    server: `Usage: lavish-axi server [--port 4387] [--verbose] [--also-listen <host>...] [--feedback-webhook <url>] [--feedback-cmd "<program> [args...]"] [--feedback-hook-env <KEY[=VALUE]>...]\n\nRun the local Lavish Editor server. Pass --verbose (or set LAVISH_AXI_DEBUG=1) to log session and watcher events to stderr. Detached server output is appended to ~/.lavish-axi/server.log, or LAVISH_AXI_STATE_DIR/server.log when set, for startup and crash diagnostics.\n\nA feedback hook pushes a review note the moment the browser sends it, so delivery no longer depends on an agent currently holding \`lavish-axi poll\` for that board. --feedback-webhook <url> POSTs the batch as JSON to an http(s) endpoint you run; --feedback-cmd "<program> [args...]" runs a local program with the same JSON on stdin (no shell runs it, so $VAR is never expanded - quote the whole command as one argument). --feedback-hook-env is repeatable and gives a --feedback-cmd hook extra environment: KEY=VALUE sets it inline, and a bare KEY carries this server's own value for that name, which is how a signing secret stays out of every process listing. Both channels deliver the same object a poll hands the agent for that batch, plus the batch's identity: \`batch_id\` (a stable id - the same one on every retry of that batch, so a receiver deduplicates re-deliveries by it), \`session\` (file, key, status "feedback", plus \`session_ended\` and \`ended_by\` when the note ended the session), \`prompts\` (each with \`prompt\`, \`selector\`, \`tag\`, \`text\`, and any resolved attachments), \`dom_snapshot\`, and the server's accept time \`at\`.\n\nDelivery is additional and durable, never a replacement: the batch stays queued for \`lavish-axi poll\`, no hook delivery ever delays or blocks that queue or the Send itself, and a batch that merely arrives again (a stale browser bubble, or a disconnected poll handing its taken batch back through \`restore\`) never re-fires a hook. Each accepted batch is recorded on disk (feedback-outbox beside state.json, with its batch_id and full payload) before the browser is told the send was accepted, then retried with backoff until every configured hook channel accepts it - across receiver outages, server restarts and replacement, session end, and polls that drain the queue; a server that still owes hook deliveries does not idle out. \`lavish-axi outbox\` lists the batches waiting. A send accepted while no hook is configured never enters the outbox: it relies on the poll lane alone, exactly as before. The hook never marks a note Delivered or Done - that bookkeeping belongs to the poll lane. These flags belong to this command only: on any other command they are refused rather than silently ignored, because which hook a note reaches must not depend on whichever agent opened that board. LAVISH_AXI_FEEDBACK_WEBHOOK and LAVISH_AXI_FEEDBACK_CMD configure the same hook from the environment, which is the only channel that survives a server Lavish auto-starts or replaces for you - a hook configured by flag lives exactly as long as the server you started with that flag. See the README's Feedback hooks section.\n\nBy default Lavish binds to 127.0.0.1 and, when Tailscale is running, this machine's Tailscale IPv4. Any explicit LAVISH_AXI_HOST overrides automatic Tailscale binding; wildcard values such as 0.0.0.0 or :: are restricted to loopback. An explicit non-wildcard LAVISH_AXI_HOST sets the bind address, and the server also listens on 127.0.0.1 so every local CLI finds it; --also-listen adds further concrete addresses (the CLI passes it when it replaces a server, to keep every address the old one served). An address that cannot be bound is retried in the background and reported as network_warning. Binding beyond loopback exposes an unauthenticated server that can read and serve arbitrary local files to anything that can reach it, so only do so on a trusted network. With automatic binding enabled, a successfully bound Tailscale listener uses its MagicDNS name in generated session links; otherwise LAVISH_AXI_LINK_HOST can set the link hostname. See README's Allowed hosts section for Host allowlisting and LAVISH_AXI_ALLOWED_HOSTS. LAVISH_AXI_NO_OPEN=1 (or --no-open) suppresses the local browser launch.\n`,
   };
 }
 

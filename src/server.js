@@ -40,6 +40,7 @@ import * as mermaidNode from "./mermaid-node.js";
 import * as tableCellHelpers from "./table-cell.js";
 import { extractMermaidSources, whiteboardSourceHash } from "./mermaid-source.js";
 import { buildFeedbackHookPayload, createFeedbackHookDelivery, describeFeedbackWebhook } from "./feedback-hook.js";
+import { createFeedbackOutbox, feedbackOutboxDir } from "./feedback-outbox.js";
 import { createExcalidrawLibraryCache, excalidrawLibrariesDir } from "./whiteboard-library-store.js";
 import { parseLibraryIconDirectives } from "./whiteboard-libraries.js";
 import {
@@ -381,13 +382,26 @@ export async function serve({
   if (tailscaleDetectionWarning) writeLog(`[lavish] WARNING: ${tailscaleDetectionWarning}`);
   // The push lane (docs/invariants.md#feedback-hook-push-lane). It is created once per server from
   // operator config, never from anything a request can influence, and it names only the channel and
-  // the webhook origin: a webhook path or query can itself be the secret.
+  // the webhook origin: a webhook path or query can itself be the secret. Its pending batches are
+  // durable in the outbox beside state.json, so a restart or replacement of this server resumes
+  // them under their own batch ids.
+  const feedbackOutbox = feedbackHook ? createFeedbackOutbox(feedbackOutboxDir(stateFile)) : null;
   const feedbackHookDelivery = createFeedbackHookDelivery(feedbackHook, {
     userAgent: version ? `lavish-axi/${version}` : "lavish-axi",
     retryDelayMs: feedbackHook?.retryDelayMs,
+    retryMaxDelayMs: feedbackHook?.retryMaxDelayMs,
     timeoutMs: feedbackHook?.timeoutMs,
+    outbox: feedbackOutbox,
     logFailure: (line) => writeLog(`[lavish] ${line}`),
     logSuccess: logEvent ? (line) => logEvent(line) : null,
+    logNotice: (line) => writeLog(`[lavish] ${line}`),
+    // When the last pending batch lands, the server may finally be idle: re-arm the timer the
+    // pending batches were holding off, and re-run the end check a Send & End had to skip while
+    // its own delivery was still owed.
+    onDrained: () => {
+      refreshIdleTimer();
+      shutdownIfNoLiveSessions();
+    },
   });
   if (feedbackHookDelivery) {
     const channels = [
@@ -395,6 +409,9 @@ export async function serve({
       feedbackHook?.command ? `command ${feedbackHook.command[0]}` : "",
     ].filter(Boolean);
     writeLog(`[lavish] feedback hook enabled (${channels.join(", ")})`);
+    // Awaited before any listener binds: the backlog's sequence numbers must be known before the
+    // first new batch mints one, so a send that races the backlog load can never collide with it.
+    await feedbackHookDelivery.ready;
   }
   let publicPort = port;
   let serverReady = false;
@@ -1230,27 +1247,31 @@ export async function serve({
       // sending chrome can settle its queued bubbles in place, and sync every other tab of this
       // session at send time rather than when a poll happens to take the batch.
       events.emit("chat-sync", req.params.key, publishedSession);
+      if (freshFeedback && hookBatch.length > 0 && feedbackHookDelivery) {
+        // The push lane fires only for the batch this send appended: an already-queued note arriving
+        // again through a stale bubble re-POST, a replayed whiteboard note, or a disconnected-poll
+        // `restore` re-emission would otherwise hand the same note to the hook a second time. The
+        // batch is recorded durably BEFORE the browser is told its send was accepted - the payload
+        // snapshot (batch id, prompts, dom_snapshot) survives receiver outages, server restarts,
+        // session end, and a poll draining the queue - and only the local record write is awaited
+        // here. The deliveries run on the engine's own retry loop, never delaying this response,
+        // and this batch stays in the poll queue exactly as it was: the hook is additional, never a
+        // replacement.
+        try {
+          await feedbackHookDelivery.accept(
+            buildFeedbackHookPayload({ key: req.params.key, session: publishedSession, prompts: hookBatch }),
+          );
+        } catch (error) {
+          writeLog(
+            `[lavish] feedback hook could not record this send: ${error instanceof Error ? error.message : String(error)}. The note is still queued for \`lavish-axi poll\`.`,
+          );
+        }
+      }
       res.json({
         status: "queued",
         pending_prompts: publishedSession.pending_prompts,
         ...serializeChatSync(publishedSession),
       });
-      if (freshFeedback && hookBatch.length > 0 && feedbackHookDelivery) {
-        // The push lane fires only for the batch this send appended: an already-queued note arriving
-        // again through a stale bubble re-POST, a replayed whiteboard note, or a disconnected-poll
-        // `restore` re-emission would otherwise hand the same note to the hook a second time. Never
-        // awaited: a slow, broken, or hanging hook must not delay, block, or undo this send, and this
-        // batch stays in the poll queue exactly as it was - the hook is additional, never a replacement.
-        try {
-          void feedbackHookDelivery.deliver(
-            buildFeedbackHookPayload({ key: req.params.key, session: publishedSession, prompts: hookBatch }),
-          );
-        } catch (error) {
-          writeLog(
-            `[lavish] feedback hook could not start for this send: ${error instanceof Error ? error.message : String(error)}. The note is still queued for \`lavish-axi poll\`.`,
-          );
-        }
-      }
 
       if (shouldEndSession) await shutdownIfNoLiveSessions();
     } catch (error) {
@@ -2330,6 +2351,10 @@ export async function serve({
     if (shuttingDown) return;
     shuttingDown = true;
     writeLog(`[lavish] shutting down: ${cause}${reason ? ` (reason=${reason})` : ""}`);
+    // Pending hook batches are not lost with the server: they stay in the outbox on disk and the
+    // next server resumes them. Stopping the loop here just stops paying for retries this process
+    // will never finish.
+    feedbackHookDelivery?.close();
     if (idleTimer) {
       clearTimeout(idleTimer);
       idleTimer = null;
@@ -2383,7 +2408,11 @@ export async function serve({
   }
 
   // Idle self-shutdown: the timer only runs while nothing is connected. Any live event chrome or
-  // active long-poll cancels it; losing the last connection (re)arms it.
+  // active long-poll cancels it; losing the last connection (re)arms it. A server that still owes
+  // feedback hook work is never idle either - pending batches, or a send whose outbox record is
+  // still being written, are exactly the work it exists for, and standing it down would park them
+  // (or sever a response for a send that already persisted) until some later server happens to
+  // start. `lavish-axi stop` (an explicit operator action) is unaffected.
   function refreshIdleTimer() {
     if (idleTimer) {
       clearTimeout(idleTimer);
@@ -2391,11 +2420,17 @@ export async function serve({
     }
     if (shuttingDown || idleTimeoutMs == null) return;
     if (liveEventClients.size > 0 || activePolls.size > 0) return;
+    if (feedbackHookDelivery?.busy()) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
-      if (!shuttingDown && liveEventClients.size === 0 && activePolls.size === 0) {
-        shutdown("", "", `idle-timeout after ${idleTimeoutMs}ms with no connections`);
-      }
+      if (shuttingDown || liveEventClients.size > 0 || activePolls.size > 0) return;
+      // The timer was armed before the work it now guards existed, so the engine is re-checked
+      // here rather than only in `refreshIdleTimer`: a batch accepted under an already armed timer
+      // must hold the server open through its own retries, not idle out from under them. No new
+      // timer is armed while the engine is busy; the engine's `onDrained` re-arms one once the
+      // last of its work lands.
+      if (feedbackHookDelivery?.busy()) return;
+      shutdown("", "", `idle-timeout after ${idleTimeoutMs}ms with no connections`);
     }, idleTimeoutMs);
     idleTimer.unref?.();
   }
@@ -2407,10 +2442,19 @@ export async function serve({
   // block the end response.
   async function shutdownIfNoLiveSessions() {
     if (liveEventClients.size > 0 || activePolls.size > 0) return;
+    // Owed hook work holds the server open exactly like the connections above: a Send & End whose
+    // batch has not reached the receiver yet - or whose record write has not finished - is not
+    // finished work, and stepping down mid-record would fail a send that already persisted.
+    if (feedbackHookDelivery?.busy()) return;
     try {
       const sessions = await store.listSessions();
       if (sessions.every((session) => session.status === "ended")) {
-        setImmediate(() => shutdown("", "", "last open session ended with no live connections"));
+        setImmediate(() => {
+          // Work admitted while `listSessions` was in flight defers the step-down exactly like the
+          // idle timer's fire-time re-check: the drain path re-runs this check once it lands.
+          if (feedbackHookDelivery?.busy()) return;
+          shutdown("", "", "last open session ended with no live connections");
+        });
       }
     } catch {
       // ignore - the idle timer remains as a backstop

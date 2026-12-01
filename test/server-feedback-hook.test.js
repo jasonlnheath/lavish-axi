@@ -10,6 +10,7 @@ process.env.LAVISH_AXI_LINK_HOST = "127.0.0.1";
 
 import { serve } from "../src/server.js";
 import { canonicalFile, sessionKey } from "../src/session-store.js";
+import { createFeedbackOutbox, feedbackOutboxDir } from "../src/feedback-outbox.js";
 
 // The operator's receiver, standing in for firstmate's inbox writer: it records every payload it is
 // handed to a file the test can read, and it can be told to refuse.
@@ -188,6 +189,7 @@ test("a Send fires the hook with the accepted batch, and the same batch is still
     assert.deepEqual(Object.keys(annotation).sort(), ["prompt", "selector", "tag", "text", "uid"]);
     assert.match(hook.dom_snapshot, /table class="budget"/);
     assert.equal(typeof hook.at, "string");
+    assert.match(hook.batch_id, /^[0-9a-f-]{36}$/, "every accepted batch carries a stable batch id");
 
     // The whole point of the issue: the hook is additional. The poll still gets the batch whole.
     const delivered = await pollOnce(base, artifact);
@@ -198,6 +200,8 @@ test("a Send fires the hook with the accepted batch, and the same batch is still
     assert.equal(afterPoll.status, "waiting");
     assert.equal(await hookRecordCount(record), 1, "one send is one hook delivery");
     assert.equal(Number(await readFile(attempts, "utf8")), 1, "a healthy hook is not retried");
+    const { entries } = await createFeedbackOutbox(feedbackOutboxDir(path.join(dir, "state.json"))).load();
+    assert.deepEqual(entries, [], "a delivered batch leaves the outbox empty");
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
@@ -312,15 +316,18 @@ test("poll keeps working on its own while a hook is configured, including for a 
   }
 });
 
-test("a webhook that refuses the batch never changes what the browser send returns or what the poll delivers", async () => {
+test("a webhook that refuses the batch keeps retrying it, without changing what the send returned or the poll delivered", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "lavish-hook-webhook-down-"));
   const artifact = path.join(dir, "report.html");
   await writeFile(artifact, "<!doctype html><html><body><h1>report</h1></body></html>");
   const seen = [];
   const receiver = createServer((req, res) => {
-    req.on("data", () => {});
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
     req.on("end", () => {
-      seen.push(req.method);
+      seen.push({ method: req.method, body: JSON.parse(raw) });
       res.writeHead(503).end("receiver down");
     });
   });
@@ -337,6 +344,7 @@ test("a webhook that refuses the batch never changes what the browser send retur
       command: null,
       extraEnv: {},
       retryDelayMs: 10,
+      retryMaxDelayMs: 40,
     },
   });
   const base = `http://127.0.0.1:${server.port}`;
@@ -354,14 +362,23 @@ test("a webhook that refuses the batch never changes what the browser send retur
     );
 
     const deadline = Date.now() + 4_000;
-    while (seen.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.deepEqual(seen, ["POST", "POST"], "the webhook retried exactly once");
+    while (seen.length < 3 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(seen.length >= 3, `the webhook is retried, not given up on, saw ${seen.length} requests`);
 
-    const failure = logs.find((line) => line.includes("feedback hook webhook failed twice"));
+    const failure = logs.find((line) => line.includes("feedback hook webhook failed for batch"));
     assert.ok(failure, `a down webhook is logged, saw: ${JSON.stringify(logs)}`);
     assert.match(failure, /HTTP 503/);
-    assert.match(failure, /still queued for `lavish-axi poll`/);
+    assert.match(failure, /retrying in/);
     assert.ok(!logs.some((line) => line.includes("error")), "the failure stayed a log line, not an error path");
+
+    // The batch is still pending on disk, so a replacement server would resume it.
+    const { entries } = await createFeedbackOutbox(feedbackOutboxDir(path.join(dir, "state.json"))).load();
+    assert.equal(entries.length, 1);
+    const batchId = entries[0].payload.batch_id;
+    assert.ok(
+      seen.every((request) => request.body.batch_id === batchId),
+      "every retry carries the same batch id",
+    );
   } finally {
     await server.close();
     await new Promise((resolve) => receiver.close(resolve));
@@ -369,15 +386,16 @@ test("a webhook that refuses the batch never changes what the browser send retur
   }
 });
 
-test("a hook process that fails outright never reaches the reviewer's Send or the agent's poll", async () => {
+test("a hook process that fails outright never reaches the reviewer's Send or the agent's poll, and stays pending", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "lavish-hook-broken-"));
   const artifact = path.join(dir, "report.html");
   await writeFile(artifact, "<!doctype html><html><body><h1>report</h1></body></html>");
   const { script, record, attempts } = await hookPaths(dir);
   const logs = [];
+  const stateFile = path.join(dir, "state.json");
   const server = await serve({
     port: 0,
-    stateFile: path.join(dir, "state.json"),
+    stateFile,
     version: "9.9.9-test",
     log: (line) => logs.push(line),
     feedbackHook: {
@@ -386,6 +404,7 @@ test("a hook process that fails outright never reaches the reviewer's Send or th
       // HOOK_FAIL_UNTIL above the attempt count means every attempt refuses.
       extraEnv: { HOOK_RECORD: record, HOOK_ATTEMPTS: attempts, HOOK_FAIL_UNTIL: "99" },
       retryDelayMs: 10,
+      retryMaxDelayMs: 40,
       timeoutMs: 2_000,
     },
   });
@@ -400,14 +419,25 @@ test("a hook process that fails outright never reaches the reviewer's Send or th
     assert.equal(delivered.prompts.length, 2);
 
     const deadline = Date.now() + 4_000;
-    while (!logs.some((line) => line.includes("feedback hook command failed twice")) && Date.now() < deadline) {
+    while (!logs.some((line) => line.includes("feedback hook command failed for batch")) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    const failure = logs.find((line) => line.includes("feedback hook command failed twice"));
+    const failure = logs.find((line) => line.includes("feedback hook command failed for batch"));
     assert.ok(failure, `a broken hook is logged, saw: ${JSON.stringify(logs)}`);
     assert.match(failure, /exit 1/);
-    assert.equal(Number(await readFile(attempts, "utf8")), 2, "one retry, and then it stops");
+    assert.match(failure, /retrying in/);
+    // The attempts keep coming at a bounded rate: the receiver being down is a wait, not a loss.
+    const keepTryingDeadline = Date.now() + 4_000;
+    let keptTrying = Number(await readFile(attempts, "utf8"));
+    while (keptTrying < 3 && Date.now() < keepTryingDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      keptTrying = Number(await readFile(attempts, "utf8"));
+    }
+    assert.ok(keptTrying >= 3, `expected the retry to continue, saw ${keptTrying} attempts`);
     assert.equal(await hookRecordCount(record), 0);
+    // And the batch is still on disk, waiting for the receiver to come back.
+    const { entries } = await createFeedbackOutbox(feedbackOutboxDir(stateFile)).load();
+    assert.equal(entries.length, 1);
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
