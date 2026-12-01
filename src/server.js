@@ -2409,9 +2409,10 @@ export async function serve({
 
   // Idle self-shutdown: the timer only runs while nothing is connected. Any live event chrome or
   // active long-poll cancels it; losing the last connection (re)arms it. A server that still owes
-  // feedback hook deliveries is never idle either - those pending batches are exactly the work it
-  // exists for, and standing it down would park them until some later server happens to start.
-  // `lavish-axi stop` (an explicit operator action) is unaffected.
+  // feedback hook work is never idle either - pending batches, or a send whose outbox record is
+  // still being written, are exactly the work it exists for, and standing it down would park them
+  // (or sever a response for a send that already persisted) until some later server happens to
+  // start. `lavish-axi stop` (an explicit operator action) is unaffected.
   function refreshIdleTimer() {
     if (idleTimer) {
       clearTimeout(idleTimer);
@@ -2419,16 +2420,16 @@ export async function serve({
     }
     if (shuttingDown || idleTimeoutMs == null) return;
     if (liveEventClients.size > 0 || activePolls.size > 0) return;
-    if (feedbackHookDelivery && feedbackHookDelivery.pending().length > 0) return;
+    if (feedbackHookDelivery?.busy()) return;
     idleTimer = setTimeout(() => {
       idleTimer = null;
       if (shuttingDown || liveEventClients.size > 0 || activePolls.size > 0) return;
-      // The timer was armed before the deliveries it now guards existed, so the pending set is
-      // re-checked here rather than only in `refreshIdleTimer`: a batch accepted under an already
-      // armed timer must hold the server open through its own retries, not idle out from under
-      // them. No new timer is armed while batches are pending; the engine's `onDrained` re-arms
-      // one once the last of them lands.
-      if (feedbackHookDelivery && feedbackHookDelivery.pending().length > 0) return;
+      // The timer was armed before the work it now guards existed, so the engine is re-checked
+      // here rather than only in `refreshIdleTimer`: a batch accepted under an already armed timer
+      // must hold the server open through its own retries, not idle out from under them. No new
+      // timer is armed while the engine is busy; the engine's `onDrained` re-arms one once the
+      // last of its work lands.
+      if (feedbackHookDelivery?.busy()) return;
       shutdown("", "", `idle-timeout after ${idleTimeoutMs}ms with no connections`);
     }, idleTimeoutMs);
     idleTimer.unref?.();
@@ -2441,9 +2442,10 @@ export async function serve({
   // block the end response.
   async function shutdownIfNoLiveSessions() {
     if (liveEventClients.size > 0 || activePolls.size > 0) return;
-    // Pending hook deliveries hold the server open exactly like the connections above: a
-    // Send & End whose batch has not reached the receiver yet is not finished work.
-    if (feedbackHookDelivery && feedbackHookDelivery.pending().length > 0) return;
+    // Owed hook work holds the server open exactly like the connections above: a Send & End whose
+    // batch has not reached the receiver yet - or whose record write has not finished - is not
+    // finished work, and stepping down mid-record would fail a send that already persisted.
+    if (feedbackHookDelivery?.busy()) return;
     try {
       const sessions = await store.listSessions();
       if (sessions.every((session) => session.status === "ended")) {

@@ -435,6 +435,70 @@ test("overlapping accepts stay in send order even when the later send's record w
   }
 });
 
+test("a drain while another accept is mid-record waits for that send, never severing its response", async () => {
+  const received = [];
+  const receiver = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      received.push(JSON.parse(raw).batch_id);
+      res.writeHead(204).end();
+    });
+  });
+  await new Promise((resolve) => receiver.listen(0, "127.0.0.1", () => resolve()));
+  const receiverPort = /** @type {import("node:net").AddressInfo} */ (receiver.address()).port;
+  try {
+    const firstPayload = annotationPayload({ at: "2026-01-01T00:00:01.000Z" });
+    const secondPayload = annotationPayload({ at: "2026-01-01T00:00:02.000Z" });
+    const drains = [];
+    let resolvedAccepts = 0;
+    const delivery = createFeedbackHookDelivery(
+      { webhook: `http://127.0.0.1:${receiverPort}/inbox`, command: null, extraEnv: {} },
+      {
+        outbox: {
+          // Two boards Send & End at once and the second batch's record write is the slow one, so
+          // the first batch lands while the second accept is still mid-record.
+          record: async (entry) => {
+            await new Promise((resolve) => setTimeout(resolve, entry.seq === 1 ? 5 : 120));
+          },
+          remove: async () => {},
+          load: async () => ({ entries: [], skipped: [] }),
+        },
+        // The server's drained wiring in miniature: the step-down check may run only when the
+        // engine says it owes nothing more.
+        onDrained: () => {
+          drains.push({ resolvedAccepts, busy: delivery.busy() });
+        },
+      },
+    );
+    const accepts = [delivery.accept(firstPayload), delivery.accept(secondPayload)];
+    for (const accept of accepts) accept.then(() => (resolvedAccepts += 1));
+
+    await waitFor(() => received.length >= 1, 8_000, "the first batch to land");
+    assert.equal(delivery.pending().length, 0, "the second batch is still mid-record, not inserted");
+    assert.equal(delivery.busy(), true, "a send between its seq mint and its insert is owed work");
+
+    const settled = await Promise.all(accepts);
+    assert.deepEqual(
+      settled.map((accepted) => accepted.recorded),
+      [true, true],
+      "both sends were answered only after their records were on disk",
+    );
+    await waitFor(() => received.length >= 2 && drains.length >= 1, 8_000, "the second batch to land and the drain");
+    assert.deepEqual(received, [firstPayload.batch_id, secondPayload.batch_id]);
+    assert.deepEqual(
+      drains,
+      [{ resolvedAccepts: 2, busy: false }],
+      "the drain fired once, after both sends had landed - not on the momentarily-empty queue",
+    );
+    delivery.close();
+  } finally {
+    await new Promise((resolve) => receiver.close(resolve));
+  }
+});
+
 test("a receiver that is down is retried until it is up, and the same batch id lands exactly once", async () => {
   const { dir, script, record, log, attempts, mode } = await createHookDir();
   const logs = [];

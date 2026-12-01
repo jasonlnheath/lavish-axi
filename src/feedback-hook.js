@@ -316,6 +316,10 @@ export function describeFeedbackWebhook(url) {
  * failed record degrades to in-memory retries with one honest log line); it rejects only on an
  * invalid payload, which is a programming error.
  *
+ * `busy()` is true while a batch is pending or an accept is between its call and its insert, and
+ * `onDrained` fires only when neither holds: a queue that empties while a send's record write is
+ * still in flight has not drained, because that send's response is still owed to its sender.
+ *
  * @param {{ webhook: string | null, command: string[] | null, extraEnv?: { [key: string]: string } }} hook
  * @param {{
  *   userAgent?: string,
@@ -331,6 +335,7 @@ export function describeFeedbackWebhook(url) {
  * @returns {{
  *   accept: (payload: any) => Promise<{ batch_id: string, seq: number, recorded: boolean }>,
  *   pending: () => Array<{ batch_id: string, seq: number, attempts: number, last_detail: string, next_attempt_at: number }>,
+ *   busy: () => boolean,
  *   ready: Promise<{ resumed: number, skipped: number }>,
  *   close: () => void,
  * } | null}
@@ -375,6 +380,9 @@ export function createFeedbackHookDelivery(
   // always inserted (and therefore delivered) before a later one, whatever order the disk writes
   // settle in.
   let acceptTail = Promise.resolve();
+  // Accepts between their seq mint and their queue insert are owed work the pending queue cannot
+  // see yet; `busy()` counts them so a caller never mistakes a mid-record send for an idle engine.
+  let admitting = 0;
 
   /**
    * Insert a batch keeping send order, whatever order accepts and the backlog load produced.
@@ -388,7 +396,7 @@ export function createFeedbackHookDelivery(
   }
 
   function notePendingState() {
-    if (queue.length === 0 && hadPending) {
+    if (queue.length === 0 && hadPending && admitting === 0) {
       hadPending = false;
       onDrained?.();
     }
@@ -435,24 +443,30 @@ export function createFeedbackHookDelivery(
     /** @type {PendingFeedbackBatch} */
     const entry = { batch_id: batchId, seq, payload, attempts: 0, last_detail: "", next_attempt_at: 0 };
     let recorded = false;
+    admitting += 1;
     const admit = async () => {
-      if (outbox) {
-        try {
-          // The durability gate: this write completes (or fails, loudly) before `accept` resolves,
-          // so the browser is never told a send was accepted while its hook batch exists only in
-          // memory.
-          await outbox.record({ seq, payload });
-          recorded = true;
-        } catch (error) {
-          logFailure?.(
-            `feedback outbox record failed for batch ${batchId} (${describeError(error)}): the batch is still queued for \`lavish-axi poll\`, and it will be retried only while this server lives`,
-          );
+      try {
+        if (outbox) {
+          try {
+            // The durability gate: this write completes (or fails, loudly) before `accept` resolves,
+            // so the browser is never told a send was accepted while its hook batch exists only in
+            // memory.
+            await outbox.record({ seq, payload });
+            recorded = true;
+          } catch (error) {
+            logFailure?.(
+              `feedback outbox record failed for batch ${batchId} (${describeError(error)}): the batch is still queued for \`lavish-axi poll\`, and it will be retried only while this server lives`,
+            );
+          }
         }
-      }
-      if (!closed) {
-        insertPending(entry);
-        hadPending = true;
-        kick();
+        if (!closed) {
+          insertPending(entry);
+          hadPending = true;
+          kick();
+        }
+      } finally {
+        admitting -= 1;
+        if (admitting === 0) notePendingState();
       }
     };
     // A later accept's record cannot begin before the earlier accept has inserted, so the queue -
@@ -472,6 +486,10 @@ export function createFeedbackHookDelivery(
       last_detail: entry.last_detail,
       next_attempt_at: entry.next_attempt_at,
     }));
+  }
+
+  function busy() {
+    return queue.length > 0 || admitting > 0;
   }
 
   function kick() {
@@ -556,7 +574,7 @@ export function createFeedbackHookDelivery(
     retryAbort.abort();
   }
 
-  return { accept, pending, ready, close };
+  return { accept, pending, busy, ready, close };
 }
 
 /**
