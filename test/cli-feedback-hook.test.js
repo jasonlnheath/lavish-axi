@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -133,11 +133,14 @@ test("lavish-axi server --help documents the hook flags, what they deliver, and 
   assert.match(help, /--feedback-hook-env/);
   assert.match(help, /LAVISH_AXI_FEEDBACK_WEBHOOK/);
   assert.match(help, /LAVISH_AXI_FEEDBACK_CMD/);
-  // The contract an agent reads: same schema as a poll, additional, never a replacement.
+  // The contract an agent reads: same schema as a poll, additional, never a replacement, and now
+  // durable - recorded before the accept response and retried until the hook takes it.
   assert.match(help, /dom_snapshot/);
   assert.match(help, /session_ended/);
+  assert.match(help, /batch_id/);
   assert.match(help, /batch stays queued for `lavish-axi poll`/);
-  assert.match(help, /at most once/);
+  assert.match(help, /retried with backoff/);
+  assert.match(help, /lavish-axi outbox/);
   assert.match(help, /belong to this command only/);
 });
 
@@ -399,6 +402,44 @@ test("an unset hook environment leaves an auto-started server exactly as it was"
     assert.ok(stoppedPort, stopped.stdout + stopped.stderr);
   } finally {
     if (!stoppedPort) await runCli(["stop", "--port", String(port)], { env });
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("lavish-axi outbox lists the pending batches a broken receiver left behind", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lavish-cli-outbox-"));
+  const outboxDir = path.join(dir, "feedback-outbox");
+  await mkdir(outboxDir, { recursive: true });
+  const batchId = "44444444-4444-4444-8444-444444444444";
+  await writeFile(
+    path.join(outboxDir, `${String(1).padStart(12, "0")}-${batchId}.json`),
+    JSON.stringify({
+      version: 1,
+      seq: 1,
+      payload: {
+        batch_id: batchId,
+        at: "2026-01-01T00:00:00.000Z",
+        session: { key: "abc1234567890abc", file: path.join(dir, "report.html"), status: "feedback" },
+        prompts: [{ prompt: "the note the receiver never took", tag: "message", text: "" }],
+        dom_snapshot: "",
+      },
+    }),
+  );
+  try {
+    const env = { ...process.env, LAVISH_AXI_STATE_DIR: dir };
+    const result = await runCli(["outbox"], { env });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, new RegExp(batchId));
+    assert.match(result.stdout, /the note the receiver never took/);
+    assert.match(result.stdout, /pending: 1/);
+
+    // The definitive empty state, with no server running anywhere.
+    await rm(path.join(outboxDir, `${String(1).padStart(12, "0")}-${batchId}.json`));
+    const empty = await runCli(["outbox"], { env });
+    assert.equal(empty.status, 0, empty.stdout + empty.stderr);
+    assert.match(empty.stdout, /pending: 0/);
+    assert.match(empty.stdout, /No feedback batches are waiting/);
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

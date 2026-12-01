@@ -25,6 +25,7 @@ import {
   createHomeOutput,
   createLibrariesOutput,
   createOpenOutput,
+  createOutboxOutput,
   createPollOutput,
   createPlaybookOutput,
   createServerSpawnOptions,
@@ -3716,4 +3717,97 @@ test("design output owns the library icon directive and the diagram playbook poi
   assert.match(diagram, /whiteboard_tooling\.library_icons/);
   assert.doesNotMatch(diagram, /%% lavish-icon/, "the syntax has one owner surface");
   assert.doesNotMatch(JSON.stringify(createHomeOutput({ bin: "lavish-axi", sessions: [] })), /lavish-icon|libraries/);
+});
+
+test("outbox output has a definitive empty state and says when the outbox fills", () => {
+  const output = createOutboxOutput({ dir: "~/.lavish-axi/feedback-outbox", entries: [], skipped: [] });
+  assert.equal(output.dir, "~/.lavish-axi/feedback-outbox");
+  assert.equal(output.pending, 0);
+  assert.equal(output.batches, undefined);
+  const help = output.help.join("\n");
+  assert.match(help, /No feedback batches are waiting/);
+  assert.match(help, /--feedback-cmd/);
+  assert.match(help, /lavish-axi server --help/);
+});
+
+test("outbox output lists pending batches in send order with ids, sizes, and the first note", () => {
+  const entry = (seq, batch_id, prompts, at) => ({
+    seq,
+    payload: {
+      batch_id,
+      at,
+      session: { key: "abc1234567890abc", file: "/home/me/work/report.html", status: "feedback" },
+      prompts,
+      dom_snapshot: "<body></body>",
+    },
+  });
+  const output = createOutboxOutput({
+    dir: "/x",
+    entries: [
+      entry(
+        3,
+        "11111111-1111-4111-8111-111111111111",
+        [{ prompt: "widen the totals column", tag: "message", text: "" }],
+        "2026-01-01T00:00:00.000Z",
+      ),
+      entry(
+        4,
+        "22222222-2222-4222-8222-222222222222",
+        [{ prompt: "second note", tag: "message", text: "" }],
+        "2026-01-01T00:01:00.000Z",
+      ),
+    ],
+    skipped: [{ file: "/x/000000000009-junk.json", reason: "not valid JSON" }],
+    home: "/home/me",
+  });
+  assert.equal(output.pending, 2);
+  assert.equal(output.oldest_at, "2026-01-01T00:00:00.000Z");
+  assert.deepEqual(output.batches, [
+    {
+      batch_id: "11111111-1111-4111-8111-111111111111",
+      seq: 3,
+      session: "abc1234567890abc",
+      file: "~/work/report.html",
+      prompts: 1,
+      at: "2026-01-01T00:00:00.000Z",
+      preview: "widen the totals column",
+    },
+    {
+      batch_id: "22222222-2222-4222-8222-222222222222",
+      seq: 4,
+      session: "abc1234567890abc",
+      file: "~/work/report.html",
+      prompts: 1,
+      at: "2026-01-01T00:01:00.000Z",
+      preview: "second note",
+    },
+  ]);
+  assert.deepEqual(output.skipped, [{ file: "000000000009-junk.json", reason: "not valid JSON" }]);
+  const help = output.help.join("\n");
+  assert.match(help, /in send order/);
+  assert.match(help, /`lavish-axi poll`/);
+});
+
+test("outbox output clips a long first note instead of printing the whole prompt", () => {
+  const longNote = "note ".repeat(60);
+  const output = createOutboxOutput({
+    dir: "/x",
+    entries: [
+      {
+        seq: 1,
+        payload: {
+          batch_id: "33333333-3333-4333-8333-333333333333",
+          at: "2026-01-01T00:00:00.000Z",
+          session: { key: "k", file: "/r.html", status: "feedback" },
+          prompts: [{ prompt: longNote, tag: "message", text: "" }],
+          dom_snapshot: "",
+        },
+      },
+    ],
+    skipped: [],
+    home: "/home/me",
+  });
+  assert.ok(output.batches[0].preview.length <= 103);
+  assert.match(output.batches[0].preview, /note note/);
+  assert.ok(!output.batches[0].preview.includes(longNote));
 });

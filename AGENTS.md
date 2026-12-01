@@ -51,7 +51,7 @@ Each line is the rule. [docs/invariants.md](docs/invariants.md) has the failure 
 - Health probes use `node:http` and destroy the socket on every exit. Do not use `fetch`. [Process model](docs/invariants.md#process-model).
 - Loopback binds first and is the port lock. A failed requested address stays in `pendingBinds` and is retried. Declare request-handler timers before the first bind. [Process model](docs/invariants.md#process-model).
 - Host allowlist, then Origin/Referer guard. Header-less CLI control requests must keep working. `*` skips hostname membership and still rejects a malformed forwarded authority. [Process model](docs/invariants.md#process-model).
-- Live-event WebSockets keep the ping/pong heartbeat so half-open sockets terminate. Idle self-shutdown keys off tracked live connections, not session status. [Process model](docs/invariants.md#process-model).
+- Live-event WebSockets keep the ping/pong heartbeat so half-open sockets terminate. Idle self-shutdown keys off tracked live connections and pending feedback-hook deliveries, never session status. [Process model](docs/invariants.md#process-model).
 - The detached server entrypoint logs `uncaughtException` and exits 1 explicitly. Each listener keeps its `error` handler after `listening`. [Process model](docs/invariants.md#process-model).
 - `/api/:key/prompts`, `/share`, whiteboard writes, and attachment upload/delete are same-origin guarded. The key alone must never queue a prompt or publish. [Request flow](docs/invariants.md#request-flow).
 - Poll control `GET` and `POST` requests reject a present foreign Origin or Referer while header-less CLI requests keep working. [Request flow](docs/invariants.md#request-flow).
@@ -66,7 +66,7 @@ Each line is the rule. [docs/invariants.md](docs/invariants.md) has the failure 
 - Only agent chat entries render as HTML. User entries are always escaped. [Request flow](docs/invariants.md#request-flow).
 - A note's Sending state is derived from the existing send bookkeeping, never tracked separately. [Request flow](docs/invariants.md#request-flow).
 - `/api/:key/prompts` rejects every new batch for an ended session. Only the internal `restore` replay is exempt. [Request flow](docs/invariants.md#request-flow).
-- The feedback hook is additional: it fires once per fresh accepted send, is never awaited by the Send route, and never replaces, consumes, or marks the delivery the poll lane still owes. [Feedback hook (push lane)](docs/invariants.md#feedback-hook-push-lane).
+- The feedback hook is additional: it fires once per fresh accepted send, records the batch durably (stable batch_id, full payload) before the accept response, retries with bounded backoff until every channel succeeds, and never replaces, consumes, or marks the delivery the poll lane still owes. [Feedback hook (push lane)](docs/invariants.md#feedback-hook-push-lane).
 - Feedback hook configuration belongs to the server (`lavish-axi server` flags or `LAVISH_AXI_FEEDBACK_*`), never to a board command, and `--feedback-cmd` is never run through a shell. [Feedback hook (push lane)](docs/invariants.md#feedback-hook-push-lane).
 - A session the user ended never reopens without explicit opt-in (`reopen: true`, the CLI's `--reopen`). [Request flow](docs/invariants.md#request-flow).
 - Poll ownership is exclusive per session in `activePolls`. Takeover installs the new holder before releasing the old one, and claims, including the reply write, serialize through `pollOwnershipLock`. [Request flow](docs/invariants.md#request-flow).
