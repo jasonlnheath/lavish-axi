@@ -371,6 +371,10 @@ export function createFeedbackHookDelivery(
   let closed = false;
   let hadPending = false;
   const retryAbort = new AbortController();
+  // Overlapping accepts serialize their record+insert through this tail, so an earlier send is
+  // always inserted (and therefore delivered) before a later one, whatever order the disk writes
+  // settle in.
+  let acceptTail = Promise.resolve();
 
   /**
    * Insert a batch keeping send order, whatever order accepts and the backlog load produced.
@@ -431,24 +435,32 @@ export function createFeedbackHookDelivery(
     /** @type {PendingFeedbackBatch} */
     const entry = { batch_id: batchId, seq, payload, attempts: 0, last_detail: "", next_attempt_at: 0 };
     let recorded = false;
-    if (outbox) {
-      try {
-        // The durability gate: this write completes (or fails, loudly) before `accept` resolves,
-        // so the browser is never told a send was accepted while its hook batch exists only in
-        // memory.
-        await outbox.record({ seq, payload });
-        recorded = true;
-      } catch (error) {
-        logFailure?.(
-          `feedback outbox record failed for batch ${batchId} (${describeError(error)}): the batch is still queued for \`lavish-axi poll\`, and it will be retried only while this server lives`,
-        );
+    const admit = async () => {
+      if (outbox) {
+        try {
+          // The durability gate: this write completes (or fails, loudly) before `accept` resolves,
+          // so the browser is never told a send was accepted while its hook batch exists only in
+          // memory.
+          await outbox.record({ seq, payload });
+          recorded = true;
+        } catch (error) {
+          logFailure?.(
+            `feedback outbox record failed for batch ${batchId} (${describeError(error)}): the batch is still queued for \`lavish-axi poll\`, and it will be retried only while this server lives`,
+          );
+        }
       }
-    }
-    if (!closed) {
-      insertPending(entry);
-      hadPending = true;
-      kick();
-    }
+      if (!closed) {
+        insertPending(entry);
+        hadPending = true;
+        kick();
+      }
+    };
+    // A later accept's record cannot begin before the earlier accept has inserted, so the queue -
+    // and the pump behind it - stays in send order. Each accept still resolves only after its own
+    // record completed (or failed, loudly).
+    const turn = acceptTail.then(admit, admit);
+    acceptTail = turn;
+    await turn;
     return { batch_id: batchId, seq, recorded };
   }
 

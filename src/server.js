@@ -396,8 +396,12 @@ export async function serve({
     logSuccess: logEvent ? (line) => logEvent(line) : null,
     logNotice: (line) => writeLog(`[lavish] ${line}`),
     // When the last pending batch lands, the server may finally be idle: re-arm the timer the
-    // pending batches were holding off.
-    onDrained: () => refreshIdleTimer(),
+    // pending batches were holding off, and re-run the end check a Send & End had to skip while
+    // its own delivery was still owed.
+    onDrained: () => {
+      refreshIdleTimer();
+      shutdownIfNoLiveSessions();
+    },
   });
   if (feedbackHookDelivery) {
     const channels = [

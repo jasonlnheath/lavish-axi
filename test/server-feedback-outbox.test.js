@@ -475,6 +475,47 @@ test("a server with a pending batch does not idle out, and reaps itself once the
   }
 });
 
+test("a Send & End held open by its delivery steps down once the batch lands, not at the idle timeout", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lavish-outbox-end-drain-"));
+  const artifact = path.join(dir, "report.html");
+  await writeFile(artifact, "<!doctype html><html><body><h1>report</h1></body></html>");
+  const receiver = await receiverPaths(dir);
+  const stateFile = path.join(dir, "state.json");
+  // The idle timeout is far beyond this test, so the only prompt step-down is the end check the
+  // drain re-runs.
+  const server = await startHookedServer({ stateFile, ...receiver, idleTimeoutMs: 120_000 });
+  const base = `http://127.0.0.1:${server.port}`;
+  try {
+    const key = await openSession(base, artifact);
+    const sent = await send(base, key, {
+      prompts: [{ prompt: "that is all, ending the review", tag: "message", text: "" }],
+      endSession: true,
+    });
+    assert.equal(sent.status, 200);
+    await waitFor(async () => (await outbox(stateFile).load()).entries.length === 1, "the final batch to be pending");
+    const heldOpen = await fetch(`${base}/health`).then((res) => res.json());
+    assert.equal(heldOpen.app, "lavish-axi", "an ended session's owed delivery still holds the server open");
+
+    await writeFile(receiver.mode, "ok");
+    await waitFor(async () => (await outbox(stateFile).load()).entries.length === 0, "the final batch to land");
+    await waitFor(
+      async () => {
+        try {
+          await fetch(`${base}/health`);
+          return false;
+        } catch {
+          return true;
+        }
+      },
+      "the drained end-state server to step down",
+      5_000,
+    );
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("a server with no hook configured never creates a feedback outbox", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "lavish-outbox-none-"));
   const artifact = path.join(dir, "report.html");

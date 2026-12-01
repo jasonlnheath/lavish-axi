@@ -381,6 +381,60 @@ test("deliveries land in send order so a hook that appends to an inbox never rac
   }
 });
 
+test("overlapping accepts stay in send order even when the later send's record write lands first", async () => {
+  const received = [];
+  const receiver = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      received.push(JSON.parse(raw).batch_id);
+      res.writeHead(204).end();
+    });
+  });
+  await new Promise((resolve) => receiver.listen(0, "127.0.0.1", () => resolve()));
+  const receiverPort = /** @type {import("node:net").AddressInfo} */ (receiver.address()).port;
+  try {
+    const firstPayload = annotationPayload({ at: "2026-01-01T00:00:01.000Z" });
+    const secondPayload = annotationPayload({ at: "2026-01-01T00:00:02.000Z" });
+    const delivery = createFeedbackHookDelivery(
+      { webhook: `http://127.0.0.1:${receiverPort}/inbox`, command: null, extraEnv: {} },
+      {
+        outbox: {
+          // Two tabs Send at once and the later batch's disk write settles first; the queue must
+          // still deliver the first send's batch before the second's.
+          record: async (entry) => {
+            await new Promise((resolve) => setTimeout(resolve, entry.seq === 1 ? 60 : 5));
+          },
+          remove: async () => {},
+          load: async () => ({ entries: [], skipped: [] }),
+        },
+      },
+    );
+    const accepts = await Promise.all([delivery.accept(firstPayload), delivery.accept(secondPayload)]);
+    assert.deepEqual(
+      accepts.map((accepted) => accepted.seq),
+      [1, 2],
+      "the seq order is the send order",
+    );
+    assert.deepEqual(
+      accepts.map((accepted) => accepted.recorded),
+      [true, true],
+      "each accept resolved only after its own record write completed",
+    );
+    await waitFor(() => received.length >= 2, 8_000, "both batches to reach the receiver");
+    assert.deepEqual(
+      received,
+      [firstPayload.batch_id, secondPayload.batch_id],
+      "the receiver saw the first send's batch first, not the one whose record write was faster",
+    );
+    delivery.close();
+  } finally {
+    await new Promise((resolve) => receiver.close(resolve));
+  }
+});
+
 test("a receiver that is down is retried until it is up, and the same batch id lands exactly once", async () => {
   const { dir, script, record, log, attempts, mode } = await createHookDir();
   const logs = [];
