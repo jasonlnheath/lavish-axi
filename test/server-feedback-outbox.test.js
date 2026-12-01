@@ -100,6 +100,52 @@ function outbox(stateFile) {
   return createFeedbackOutbox(feedbackOutboxDir(stateFile));
 }
 
+// The receiver for the end-shutdown race: it takes a beat before deciding (placing the first
+// batch's landing while a second board's queue write still holds the store lock), then accepts the
+// first batch it is offered and holds every later batch back until HOOK_MODE_FILE says "ok" - so a
+// second board's delivery stays owed for exactly as long as the test wants.
+const RACE_RECEIVER_SCRIPT = `
+import { appendFile, readFile } from "node:fs/promises";
+
+let raw = "";
+process.stdin.setEncoding("utf8");
+for await (const chunk of process.stdin) raw += chunk;
+const payload = JSON.parse(raw);
+await new Promise((resolve) => setTimeout(resolve, 10));
+
+let accepted = 0;
+try {
+  accepted = (await readFile(process.env.HOOK_RECORD, "utf8")).split("\\n").filter((line) => line.trim()).length;
+} catch {}
+let mode = "";
+try {
+  mode = (await readFile(process.env.HOOK_MODE_FILE, "utf8")).trim();
+} catch {}
+if (mode !== "ok" && accepted > 0) {
+  await appendFile(process.env.HOOK_LOG, JSON.stringify({ batch_id: payload.batch_id, ok: false }) + "\\n");
+  console.error("the receiver holds later batches back until it is told to take them");
+  process.exit(1);
+}
+await appendFile(process.env.HOOK_LOG, JSON.stringify({ batch_id: payload.batch_id, ok: true }) + "\\n");
+await appendFile(process.env.HOOK_RECORD, JSON.stringify({ payload }) + "\\n");
+`;
+
+/**
+ * @param {string} dir
+ */
+async function raceReceiverPaths(dir) {
+  const script = path.join(dir, "race-receiver.mjs");
+  await writeFile(script, RACE_RECEIVER_SCRIPT);
+  await chmod(script, 0o700);
+  return {
+    script,
+    record: path.join(dir, "race-record.jsonl"),
+    log: path.join(dir, "race-attempts.jsonl"),
+    attempts: path.join(dir, "race-attempts"),
+    mode: path.join(dir, "race-mode"),
+  };
+}
+
 /**
  * @param {{
  *   stateFile: string,
@@ -513,6 +559,83 @@ test("a Send & End held open by its delivery steps down once the batch lands, no
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an admit landing between the end-shutdown check and its deferred shutdown must not sever that send", async () => {
+  // The race is one macrotask wide in the code and wider than that only through the store lock, so
+  // each attempt lines the window up deliberately: board B's huge queue write holds the store lock
+  // while board A's landing runs the end-shutdown check, whose listSessions then queues behind B -
+  // so B's admit is guaranteed to be in flight when the deferred shutdown immediate fires. The
+  // whole sequence is retried so a scheduling hiccup on one attempt cannot mask the regression.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "lavish-outbox-toctou-"));
+    let server = null;
+    try {
+      const alpha = path.join(dir, "alpha.html");
+      const beta = path.join(dir, "beta.html");
+      await writeFile(alpha, "<!doctype html><html><body><h1>alpha</h1></body></html>");
+      await writeFile(beta, "<!doctype html><html><body><h1>beta</h1></body></html>");
+      const receiver = await raceReceiverPaths(dir);
+      const stateFile = path.join(dir, "state.json");
+      server = await startHookedServer({ stateFile, ...receiver, idleTimeoutMs: 60_000 });
+      const base = `http://127.0.0.1:${server.port}`;
+      const keyAlpha = await openSession(base, alpha);
+      const keyBeta = await openSession(base, beta);
+
+      // Board B's send is big enough that its queue write holds the store lock past board A's
+      // first landing; its notes are ordinary reviewer words.
+      const flood = Array.from({ length: 20_000 }, (_, i) => ({
+        prompt: `note ${i}: tighten the margins on this row`,
+        tag: "message",
+        text: "",
+      }));
+      assert.ok(JSON.stringify({ prompts: flood, endSession: true }).length < 1_900_000, "the flood fits the body cap");
+      const sentAlpha = send(base, keyAlpha, {
+        prompts: [{ prompt: "that is all from this board", tag: "message", text: "" }],
+        endSession: true,
+      });
+      const sentBeta = send(base, keyBeta, { prompts: flood, endSession: true });
+
+      const first = await sentAlpha;
+      assert.equal(first.status, 200);
+      const second = await sentBeta.then(
+        (result) => result,
+        (error) => error,
+      );
+      assert.ok(
+        !(second instanceof Error) && second.status === 200,
+        "a send whose batch was durably recorded must never look failed to the board that sent it",
+      );
+
+      // Board A's batch is the first the receiver takes; it lands while board B is still in its
+      // queue write, so the end-shutdown check passes with board B not yet admitted.
+      await waitFor(async () => (await readJsonl(receiver.record)).length >= 1, "board A's batch to land");
+      const heldOpen = await fetch(`${base}/health`).then(
+        (res) => res.json(),
+        () => null,
+      );
+      assert.equal(heldOpen?.app, "lavish-axi", "board B's owed delivery holds the server open");
+
+      // The receiver takes board B's batch too, and only then may the server step down.
+      await writeFile(receiver.mode, "ok");
+      const landed = await waitFor(
+        async () => ((await readJsonl(receiver.record)).length >= 2 ? await readJsonl(receiver.record) : []),
+        "board B's batch to land after the receiver took it",
+      );
+      assert.equal(landed.length, 2);
+      await waitFor(async () => {
+        try {
+          await fetch(`${base}/health`);
+          return false;
+        } catch {
+          return true;
+        }
+      }, "the server to step down after board B's batch landed");
+    } finally {
+      if (server) await server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   }
 });
 

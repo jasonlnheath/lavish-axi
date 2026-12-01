@@ -2449,7 +2449,12 @@ export async function serve({
     try {
       const sessions = await store.listSessions();
       if (sessions.every((session) => session.status === "ended")) {
-        setImmediate(() => shutdown("", "", "last open session ended with no live connections"));
+        setImmediate(() => {
+          // Work admitted while `listSessions` was in flight defers the step-down exactly like the
+          // idle timer's fire-time re-check: the drain path re-runs this check once it lands.
+          if (feedbackHookDelivery?.busy()) return;
+          shutdown("", "", "last open session ended with no live connections");
+        });
       }
     } catch {
       // ignore - the idle timer remains as a backstop
